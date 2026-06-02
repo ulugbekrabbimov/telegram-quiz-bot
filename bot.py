@@ -1,3 +1,4 @@
+# bot.py
 import logging
 import asyncio
 import random
@@ -8,17 +9,18 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 from aiogram.types import BotCommand, MenuButtonWebApp, WebAppInfo, FSInputFile
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-# 📊 Matplotlib kutubxonasini ulaymiz (Rasm chizish uchun)
 import matplotlib
-matplotlib.use('Agg')  # Serverda muammosiz ishlashi uchun fon rejimi
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-# database.py bilan ulanish
 from database import (
     init_db, add_user, add_question, get_random_question, get_correct_answer, 
     update_score, get_leaderboard, get_user_stats, get_total_users_count, 
-    get_all_users_list, get_daily_top_3, reset_daily_scores
+    get_all_users_list, get_daily_top_3, reset_daily_scores,
+    set_user_lang, get_user_lang, start_group_session, check_and_lock_group_session,
+    get_user_files, get_random_question_by_file, get_all_uploaded_files
 )
+from texts import TEXTS
 
 logging.basicConfig(level=logging.INFO)
 
@@ -31,26 +33,40 @@ dp = Dispatcher()
 
 active_timers = {}
 
-def get_main_menu():
+def get_main_menu(lang):
     builder = ReplyKeyboardBuilder()
-    builder.button(text="🎲 Testni boshlash")
-    builder.button(text="🏆 Reyting")
-    builder.button(text="📊 Shaxsiy statistika")
-    builder.button(text="ℹ️ Yordam")
-    builder.adjust(2, 2)
+    builder.button(text=TEXTS[lang]['start_test'])
+    builder.button(text=TEXTS[lang]['my_tests'])
+    builder.button(text=TEXTS[lang]['rating'])
+    builder.button(text=TEXTS[lang]['stats'])
+    builder.button(text=TEXTS[lang]['help'])
+    builder.adjust(2, 1, 2)
     return builder.as_markup(resize_keyboard=True)
+
+def get_test_menu(lang):
+    builder = ReplyKeyboardBuilder()
+    builder.button(text=TEXTS[lang]['stop_test'])
+    return builder.as_markup(resize_keyboard=True)
+
+def get_lang_keyboard():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🇺🇿 O'zbekcha", callback_data="setlang_uz")
+    builder.button(text="🇷🇺 Русский", callback_data="setlang_ru")
+    builder.button(text="🇬🇧 English", callback_data="setlang_en")
+    builder.adjust(1)
+    return builder.as_markup()
 
 async def set_bot_commands(bot: Bot):
     commands = [
-        BotCommand(command="start", description="Botni ishga tushirish"),
-        BotCommand(command="test", description="Yangi savol olish"),
+        BotCommand(command="start", description="Botni ishga tushirish / Restart"),
+        BotCommand(command="test", description="Yangi savol / New test"),
         BotCommand(command="rating", description="Top-10 reyting"),
-        BotCommand(command="stats", description="Sizning statistikangiz"),
+        BotCommand(command="stats", description="Statistika / Stats"),
         BotCommand(command="admin", description="Admin paneli")
     ]
     await bot.set_my_commands(commands)
 
-def build_shuffled_keyboard(q_id, opt_a, opt_b, opt_c, opt_d):
+def build_shuffled_keyboard(q_id, opt_a, opt_b, opt_c, opt_d, file_name=""):
     options_list = [
         {"text": opt_a, "key": "A"},
         {"text": opt_b, "key": "B"},
@@ -61,11 +77,11 @@ def build_shuffled_keyboard(q_id, opt_a, opt_b, opt_c, opt_d):
     builder = InlineKeyboardBuilder()
     for i, opt in enumerate(options_list):
         letter = chr(65 + i)
-        builder.button(text=f"{letter}) {opt['text']}", callback_data=f"ans_{q_id}_{opt['key']}")
+        safe_file = file_name[:20] if file_name else "none"
+        builder.button(text=f"{letter}) {opt['text']}", callback_data=f"ans_{q_id}_{opt['key']}_{safe_file}")
     builder.adjust(1)
     return builder.as_markup()
 
-# Kunlik g'oliblarni e'lon qilish
 async def send_daily_winners():
     top_3 = await get_daily_top_3()
     if top_3:
@@ -73,24 +89,21 @@ async def send_daily_winners():
         medals = ["🥇", "🥈", "🥉"]
         for idx, (username, daily_score) in enumerate(top_3):
             text += f"{medals[idx]} @{username} — Bugun **{daily_score} ball** to'pladi!\n"
-        text += f"\nAjoyib Natija! 👏 Ertangi kunlik g'oliblik uchun musobaqa hozirdan boshlandi. Omad!"
     else:
         text = "📢 Bugun guruhda hech kim test ishlamadi, shuning uchun kunlik g'oliblar aniqlanmadi."
-    
     try:
         await bot.send_message(chat_id=GURUH_ID, text=text, parse_mode="Markdown")
     except Exception as e:
         logging.error(f"Guruhga yuborishda xato: {e}")
     await reset_daily_scores()
 
-# ⏱ Taymer funksiyasi
-async def question_timer(msg_id, chat_id, correct_option):
+async def question_timer(msg_id, chat_id, correct_option, lang, file_name=""):
     await asyncio.sleep(30) 
     if active_timers.get(msg_id) == "pending":
         try:
-            text = f"⏰ **Vaqt tugadi!**\n\nAfsuski, ushbu savolga 30 soniya ichida hech kim javob bera olmadi. 🤷‍♂️\n✔️ **To'g'ri javob:** {correct_option}"
+            text = TEXTS[lang]['time_up'].format(correct=correct_option)
             next_builder = InlineKeyboardBuilder()
-            next_builder.button(text="➡️ Keyingi savol", callback_data="next_question")
+            next_builder.button(text=TEXTS[lang]['next_q'], callback_data=f"next_{file_name}")
             await bot.edit_message_text(chat_id=chat_id, message_id=msg_id, text=text, reply_markup=next_builder.as_markup(), parse_mode="Markdown")
             active_timers.pop(msg_id, None)
         except Exception as e:
@@ -101,44 +114,95 @@ async def send_welcome(message: types.Message):
     username = message.from_user.username or message.from_user.first_name
     chat_title = message.chat.title if message.chat.type in ["group", "supergroup"] else "Shaxsiy chat"
     await add_user(message.from_user.id, username, chat_title)
-    await message.reply("Salom! Quiz botga xush kelibsiz. Quyidagi tugmalardan foydalaning 👇", reply_markup=get_main_menu())
-
-@dp.message(Command("admin"))
-async def admin_panel(message: types.Message):
-    if message.from_user.id == ADMIN_ID:
-        total_users = await get_total_users_count()
-        users_list = await get_all_users_list()
-        text = f"🛠 **SMART QUIZ BOT - ADMIN PANELI** 🛠\n\n👥 **Jami a'zolar soni:** {total_users} ta foydalanuvchi\n\n📋 **Foydalanuvchilar ro'yxati:**\n"
-        for idx, (u_id, username, score, joined_from) in enumerate(users_list, 1):
-            user_label = f"@{username}" if username and username != "None" else f"Foydalanuvchi {u_id}"
-            text += f"{idx}. [{user_label}](tg://user?id={u_id}) — ⭐️ {score} ball | 📍 {joined_from}\n"
-        await message.answer(text, parse_mode="Markdown")
+    
+    if message.chat.type in ["group", "supergroup"]:
+        await message.reply(TEXTS['uz']['welcome'], reply_markup=get_main_menu('uz'))
     else:
-        await message.answer("⚠️ Bu buyruq faqat bot admini uchun mo'ljallangan!")
+        await message.answer(TEXTS['uz']['choose_lang'], reply_markup=get_lang_keyboard())
 
-@dp.message(F.text == "🎲 Testni boshlash")
+@dp.callback_query(F.data.startswith("setlang_"))
+async def save_language(callback: types.CallbackQuery):
+    lang = callback.data.split("_")[1]
+    await set_user_lang(callback.from_user.id, lang)
+    await callback.message.delete()
+    await callback.message.answer(TEXTS[lang]['welcome'], reply_markup=get_main_menu(lang))
+    await callback.answer()
+
+@dp.message(F.text.in_([TEXTS['uz']['start_test'], TEXTS['ru']['start_test'], TEXTS['en']['start_test']]))
+@dp.message(F.text.in_([TEXTS['uz']['my_tests'], TEXTS['ru']['my_tests'], TEXTS['en']['my_tests']]))
 @dp.message(Command("test"))
-async def start_test(message: types.Message):
-    row = await get_random_question()
+async def show_my_files(message: types.Message):
+    is_group = message.chat.type in ["group", "supergroup"]
+    lang = await get_user_lang(message.from_user.id) if not is_group else "uz"
+    
+    if is_group:
+        row = await get_random_question()
+        if row:
+            q_id, q_text, opt_a, opt_b, opt_c, opt_d = row
+            markup = build_shuffled_keyboard(q_id, opt_a, opt_b, opt_c, opt_d, "guruh")
+            msg = await message.answer(f"❓ **SAVOL:**\n{q_text}", reply_markup=markup, parse_mode="Markdown")
+            await start_group_session(msg.message_id)
+            correct_option = await get_correct_answer(q_id)
+            active_timers[msg.message_id] = "pending"
+            asyncio.create_task(question_timer(msg.message_id, message.chat.id, correct_option, lang, "guruh"))
+        else:
+            await message.answer(TEXTS[lang]['no_questions'])
+        return
+
+    files = await get_user_files(message.from_user.id)
+    if not files:
+        await message.answer(TEXTS[lang]['no_files'])
+        return
+    
+    builder = InlineKeyboardBuilder()
+    for f_name in files:
+        builder.button(text=f"📄 {f_name}", callback_data=f"runfile_{f_name}")
+    builder.adjust(1)
+    await message.answer(TEXTS[lang]['choose_file'], reply_markup=builder.as_markup())
+
+@dp.callback_query(F.data.startswith("runfile_"))
+async def start_file_test(callback: types.CallbackQuery):
+    file_name = callback.data.replace("runfile_", "")
+    user_id = callback.from_user.id
+    lang = await get_user_lang(user_id)
+    
+    row = await get_random_question_by_file(user_id, file_name)
     if row:
+        await callback.message.delete()
         q_id, q_text, opt_a, opt_b, opt_c, opt_d = row
-        markup = build_shuffled_keyboard(q_id, opt_a, opt_b, opt_c, opt_d)
-        msg = await message.answer(f"❓ **SAVOL:**\n{q_text}\n\n⏱ _Javob berish uchun 30 soniya vaqtingiz bor!_", reply_markup=markup, parse_mode="Markdown")
+        markup = build_shuffled_keyboard(q_id, opt_a, opt_b, opt_c, opt_d, file_name)
+        
+        await callback.message.answer(TEXTS[lang]['test_mode'], reply_markup=get_test_menu(lang))
+        msg = await callback.message.answer(f"❓ **SAVOL ({file_name}):**\n{q_text}", reply_markup=markup, parse_mode="Markdown")
+        
         correct_option = await get_correct_answer(q_id)
         active_timers[msg.message_id] = "pending"
-        asyncio.create_task(question_timer(msg.message_id, message.chat.id, correct_option))
+        asyncio.create_task(question_timer(msg.message_id, callback.message.chat.id, correct_option, lang, file_name))
     else:
-        await message.answer("Bazada savollar mavjud emas. Avval test faylini (.txt) yuklang.")
+        await callback.answer(TEXTS[lang]['no_questions'], show_alert=True)
+    await callback.answer()
 
 @dp.callback_query(F.data.startswith("ans_"))
 async def check_answer(callback: types.CallbackQuery):
     msg_id = callback.message.message_id
-    _, q_id, user_answer = callback.data.split("_")
+    parts = callback.data.split("_")
+    q_id = parts[1]
+    user_answer = parts[2]
+    file_name = parts[3] if len(parts) > 3 else "none"
+    
     user_id = callback.from_user.id
+    is_group = callback.message.chat.type in ["group", "supergroup"]
+    lang = await get_user_lang(user_id) if not is_group else "uz"
     
     if msg_id not in active_timers:
-        await callback.answer("⏰ Kechikdingiz! Bu savol uchun ajratilgan vaqt tugagan.", show_alert=True)
+        await callback.answer(TEXTS[lang]['late_answer'], show_alert=True)
         return
+
+    if is_group:
+        username = callback.from_user.username or callback.from_user.first_name
+        if not await check_and_lock_group_session(msg_id, username):
+            await callback.answer(TEXTS[lang]['group_locked'], show_alert=True)
+            return
 
     active_timers.pop(msg_id, None)
     correct_option = await get_correct_answer(q_id)
@@ -146,99 +210,129 @@ async def check_answer(callback: types.CallbackQuery):
     if correct_option:
         if user_answer == correct_option:
             await update_score(user_id, 10)
-            text = f"✅ **To'g'ri!** (Asl javob: {correct_option})\n👤 Javob berdi: {callback.from_user.full_name}\n💰 **+10 ball!**"
+            text = TEXTS[lang]['correct_msg'].format(name=callback.from_user.full_name, answer=user_answer)
         else:
             await update_score(user_id, -2)
-            text = f"❌ **Noto'g'ri!**\n👤 {callback.from_user.full_name} {user_answer} variantni tanladi.\n✔️ To'g'ri javob: {correct_option}\n📉 **-2 ball!**"
+            text = TEXTS[lang]['wrong_msg'].format(name=callback.from_user.full_name, answer=user_answer, correct=correct_option)
             
         next_builder = InlineKeyboardBuilder()
-        next_builder.button(text="➡️ Keyingi savol", callback_data="next_question")
+        next_builder.button(text=TEXTS[lang]['next_q'], callback_data=f"next_{file_name}")
         await callback.message.edit_text(text, reply_markup=next_builder.as_markup(), parse_mode="Markdown")
     await callback.answer()
 
-@dp.callback_query(F.data == "next_question")
+@dp.callback_query(F.data.startswith("next_"))
 async def next_question_handler(callback: types.CallbackQuery):
-    row = await get_random_question()
+    file_name = callback.data.replace("next_", "")
+    user_id = callback.from_user.id
+    is_group = callback.message.chat.type in ["group", "supergroup"]
+    lang = await get_user_lang(user_id) if not is_group else "uz"
+    
+    if is_group or file_name == "guruh":
+        row = await get_random_question()
+    else:
+        row = await get_random_question_by_file(user_id, file_name)
+        
     if row:
         q_id, q_text, opt_a, opt_b, opt_c, opt_d = row
-        markup = build_shuffled_keyboard(q_id, opt_a, opt_b, opt_c, opt_d)
-        msg = await callback.message.answer(f"❓ **SAVOL:**\n{q_text}\n\n⏱ _Javob berish uchun 30 soniya vaqtingiz bor!_", reply_markup=markup, parse_mode="Markdown")
+        markup = build_shuffled_keyboard(q_id, opt_a, opt_b, opt_c, opt_d, file_name)
+        msg = await callback.message.answer(f"❓ **SAVOL:**\n{q_text}", reply_markup=markup, parse_mode="Markdown")
         await callback.message.edit_reply_markup(reply_markup=None)
+        
+        if is_group:
+            await start_group_session(msg.message_id)
+            
         correct_option = await get_correct_answer(q_id)
         active_timers[msg.message_id] = "pending"
-        asyncio.create_task(question_timer(msg.message_id, callback.message.chat.id, correct_option))
+        asyncio.create_task(question_timer(msg.message_id, callback.message.chat.id, correct_option, lang, file_name))
     else:
-        await callback.message.answer("Bazada savollar tugadi yoki mavjud emas.")
+        await callback.message.answer(TEXTS[lang]['no_questions'])
     await callback.answer()
 
-@dp.message(F.text == "🏆 Reyting")
+@dp.message(F.text.in_([TEXTS['uz']['stop_test'], TEXTS['ru']['stop_test'], TEXTS['en']['stop_test']]))
+async def stop_test_ui(message: types.Message):
+    lang = await get_user_lang(message.from_user.id)
+    await message.answer("🛑 Test to'xtatildi.", reply_markup=get_main_menu(lang))
+
+@dp.message(F.text.in_([TEXTS['uz']['rating'], TEXTS['ru']['rating'], TEXTS['en']['rating']]))
 @dp.message(Command("rating"))
 async def show_leaderboard(message: types.Message):
+    lang = await get_user_lang(message.from_user.id) if message.chat.type == "private" else "uz"
     leaders = await get_leaderboard()
     if not leaders:
-        await message.answer("Hozircha reyting shakllanmagan.")
+        await message.answer(TEXTS[lang]['no_leaderboard'])
         return
-    text = "🏆 **TOP-10 FOYDALANUVCHILAR REYTINGI** 🏆\n\n"
+    text = TEXTS[lang]['leaderboard_title']
     for idx, (username, score) in enumerate(leaders, 1):
-        text += f"{idx}. @{username} — ⭐️ {score} ball\n"
+        text += f"{idx}. @{username} — ⭐️ {score}\n"
     await message.answer(text, parse_mode="Markdown")
 
-# 📊 YANGILANGAN STATISTIKA: INFOGRAFIKA (DIAGRAMMA) BILAN CHIQLASH
-@dp.message(F.text == "📊 Shaxsiy statistika")
+@dp.message(F.text.in_([TEXTS['uz']['stats'], TEXTS['ru']['stats'], TEXTS['en']['stats']]))
 @dp.message(Command("stats"))
 async def show_my_stats(message: types.Message):
     user_id = message.from_user.id
+    lang = await get_user_lang(user_id) if message.chat.type == "private" else "uz"
     stats = await get_user_stats(user_id)
     
     if stats and stats[1] > 0:
         score, total_attempts = stats
-        
-        # Matematik hisob-kitoblar (To'g'ri va xato foizini aniqlash)
-        # Har bir to'g'ri javob 10 ball, agar xato bo'lsa -2 chegirilgan.
-        # Maksimal ball = jami urinishlar * 10. Shunga qarab taxminiy to'g'ri javoblar sonini topamiz:
         correct_guesses = max(0, int((score + 2 * total_attempts) / 12))
         wrong_guesses = max(0, total_attempts - correct_guesses)
         
-        # 🎨 INFOGRAFIKA: Diagramma chizish jarayoni
-        labels = ['To\'g\'ri javoblar', 'Xato javoblar']
+        labels = [TEXTS[lang]['pie_correct'], TEXTS[lang]['pie_wrong']]
         sizes = [correct_guesses, wrong_guesses]
-        colors = ['#2ecc71', '#e74c3c'] # Yashil va Qizil ranglar
-        explode = (0.05, 0) # To'g'ri javobni biroz ajratib ko'rsatish
+        colors = ['#2ecc71', '#e74c3c']
         
         plt.figure(figsize=(6, 5))
-        plt.pie(sizes, explode=explode, labels=labels, colors=colors, autopct='%1.1f%%',
+        plt.pie(sizes, explode=(0.05, 0), labels=labels, colors=colors, autopct='%1.1f%%',
                 shadow=True, startangle=140, textprops={'fontsize': 12, 'weight': 'bold'})
-        plt.title(f"@{message.from_user.username or 'Talaba'} - Bilim Diagrammasi\n(Jami savollar: {total_attempts} ta)", fontsize=14, weight='bold', pad=20)
         
-        # Rasmni vaqtincha saqlash
+        title_text = TEXTS[lang]['stats_title'].format(username=message.from_user.username or 'User', total=total_attempts)
+        plt.title(title_text, fontsize=12, weight='bold', pad=20)
+        
         file_path = f"stats_{user_id}.png"
         plt.savefig(file_path, bbox_inches='tight', dpi=150)
-        plt.close() # Xotirani bo'shatish
+        plt.close()
         
-        # Rasmni foydalanuvchiga matn bilan birga yuborish
         photo = FSInputFile(file_path)
-        text = (
-            f"📊 **Sizning umumiy natijalaringiz:**\n\n"
-            f"⭐️ **To'plangan umumiy ball:** {score} ball\n"
-            f"📝 **Jami yechilgan testlar:** {total_attempts} ta\n"
-            f"✅ **To'g'ri topilgan:** {correct_guesses} ta\n"
-            f"❌ **Xato topilgan:** {wrong_guesses} ta\n"
-        )
-        await message.answer_photo(photo=photo, caption=text, parse_mode="Markdown")
+        caption_text = TEXTS[lang]['stats_msg'].format(score=score, total=total_attempts, correct=correct_guesses, wrong=wrong_guesses)
         
-        # Vaqtinchalik faylni o'chirib tashlaymiz
-        if os.path.exists(file_path):
-            os.remove(file_path)
+        await message.answer_photo(photo=photo, caption=caption_text, parse_mode="Markdown")
+        if os.path.exists(file_path): os.remove(file_path)
     else:
-        await message.answer("Siz hali birorta ham test topshirmadingiz. Statistika mavjud emas.")
+        await message.answer(TEXTS[lang]['no_stats'])
 
-@dp.message(F.text == "ℹ️ Yordam")
+@dp.message(F.text.in_([TEXTS['uz']['help'], TEXTS['ru']['help'], TEXTS['en']['help']]))
 async def show_help(message: types.Message):
-    await message.answer("ℹ️ **Botdan foydalanish yo'riqnomasi:**\n\n1. Menga savollar yozilgan `.txt` fayl yuboring.\n2. Fayl formati har bir blok boshida `#` belgisi, to'g'ri variantda `+` va noto'g'rilarida `-` bo'lishi kerak.\n3. Har safar test ishlaganingizda variantlar o'rni **avtomatik ravishda aralashadi**.", parse_mode="Markdown")
+    lang = await get_user_lang(message.from_user.id) if message.chat.type == "private" else "uz"
+    await message.answer(TEXTS[lang]['help_msg'], parse_mode="Markdown")
+
+@dp.message(Command("admin"))
+async def admin_panel(message: types.Message):
+    if message.from_user.id == ADMIN_ID:
+        total_users = await get_total_users_count()
+        users_list = await get_all_users_list()
+        all_files = await get_all_uploaded_files()
+        
+        text = f"🛠 **MUKAMMAL ADMIN PANEL** 🛠\n\n👥 **Jami a'zolar soni:** {total_users}\n\n"
+        
+        text += "📊 **A'zolar Ro'yxati (Reyting tartibida):**\n"
+        for idx, (u_id, username, score, joined_from) in enumerate(users_list, 1):
+            text += f"{idx}. @{username} (ID: `{u_id}`) — ⭐️ {score} ball | 📍 {joined_from}\n"
+        
+        text += "\n📁 **Foydalanuvchilar Yuklagan Test Fayllari:**\n"
+        if all_files:
+            for idx, (f_name, u_id, u_name, q_count) in enumerate(all_files, 1):
+                owner_username = f"@{u_name}" if u_name else "Username yo'q"
+                text += f"{idx}. 📄 `{f_name}`\n   👤 **Yuklovchi:** {owner_username} (ID: `{u_id}`) — 📊 {q_count} ta savol\n"
+        else:
+            text += "📭 Hozircha hech kim test fayli yuklamadi.\n"
+            
+        await message.answer(text, parse_mode="Markdown")
 
 @dp.message(F.document)
 async def handle_document(message: types.Message):
     document = message.document
+    user_id = message.from_user.id
     if document.file_name.endswith('.txt'):
         file_info = await bot.get_file(document.file_id)
         file_content = await bot.download_file(file_info.file_path)
@@ -252,34 +346,37 @@ async def handle_document(message: types.Message):
             if len(lines) >= 5:
                 q_text = lines[0]
                 options = lines[1:5]
-                clean_options = []
-                correct_option = ""
+                clean_options, correct_option = [], ""
                 for i, opt in enumerate(options):
                     letter = chr(65 + i)
                     if opt.startswith('+'):
                         correct_option = letter
                         clean_options.append(opt[1:].strip())
-                    elif opt.startswith('-'):
-                        clean_options.append(opt[1:].strip())
                     else:
-                        clean_options.append(opt.strip())
+                        clean_options.append(opt[1:].strip() if opt.startswith('-') else opt.strip())
                 if len(clean_options) == 4 and correct_option:
-                    await add_question(document.file_name, q_text, clean_options[0], clean_options[1], clean_options[2], clean_options[3], correct_option)
+                    await add_question(document.file_name, q_text, clean_options[0], clean_options[1], clean_options[2], clean_options[3], correct_option, user_id)
                     saved_questions += 1
-        await message.reply(f"🔥 Bazaga jami {saved_questions} ta savol muvaffaqiyatli yuklandi.")
+        await message.reply(f"🔥 Bazaga o'zingizga tegishli jami {saved_questions} ta savol muvaffaqiyatli yuklandi. Uni '📁 Mening testlarim' bo'limidan ko'rib ishla olasiz.")
     else:
         await message.reply("Faqat `.txt` formatidagi fayl yuboring.")
+
+# ⚠️ NOMA'LUM SO'ROVLAR HANDLERI (Eng oxirida bo'lishi shart!)
+@dp.message()
+async def handle_unknown_messages(message: types.Message):
+    # Guruhlardagi oddiy gaplashuvlarga bot xalaqit bermaydi
+    if message.chat.type in ["group", "supergroup"]:
+        return
+        
+    # Shaxsiy chatda foydalanuvchining tanlagan tiliga qarab ogohlantirish beradi
+    user_id = message.from_user.id
+    lang = await get_user_lang(user_id)
+    await message.answer(TEXTS[lang]['unknown_request'], parse_mode="Markdown")
 
 async def main():
     await init_db()
     await set_bot_commands(bot)
-    
-    await bot.set_chat_menu_button(
-        menu_button=MenuButtonWebApp(
-            text="✍️",
-            web_app=WebAppInfo(url="https://forms.gle/ypL8UHvS7JM8Ud5v5")
-        )
-    )
+    await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="✍️", web_app=WebAppInfo(url="https://forms.gle/ypL8UHvS7JM8Ud5v5")))
     
     scheduler = AsyncIOScheduler(timezone="Asia/Tashkent")
     scheduler.add_job(send_daily_winners, 'cron', hour=22, minute=0)
@@ -288,4 +385,4 @@ async def main():
     await dp.start_polling(bot)
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    asyncio.run(main()) 
